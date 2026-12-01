@@ -1,0 +1,13 @@
+{
+  "name": "remotodesk",
+  "version": "1.0.0",
+  "description": "Aplicativo multiplataforma de control remoto estilo AnyDesk (Electron + WebRTC)",
+  "private": true,
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix desktop install",
+    "server": "npm --prefix server start",
+    "desktop": "npm --prefix desktop start",
+    "desktop:second": "npm --prefix desktop run start:second",
+    "build:win": "npm --prefix desktop run build:win"
+  }
+}

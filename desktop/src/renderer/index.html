@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RemotoDesk</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Barra superior -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">RD</div>
+      <div>
+        <div class="brand-name">RemotoDesk</div>
+        <div class="brand-sub">Control Remoto Multiplataforma</div>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div id="serverStatus" class="status-pill status-offline">
+        <span class="dot"></span>
+        <span id="serverStatusText">Desconectado</span>
+      </div>
+      <button id="btnOpenDownloads" class="btn btn-ghost" title="Abrir carpeta de archivos recibidos">
+        📁 Descargas
+      </button>
+      <button id="btnSettings" class="btn btn-ghost" title="Configuración">
+        ⚙️ Ajustes
+      </button>
+    </div>
+  </header>
+
+  <!-- Vista Dashboard -->
+  <main id="dashboardView" class="dashboard">
+    <!-- Banner si alguien está controlando este equipo -->
+    <section id="hostActiveBanner" class="host-banner hidden">
+      <div class="host-banner-info">
+        <span class="pulse-dot"></span>
+        <div>
+          <strong id="hostBannerTitle">Sesión entrante activa</strong>
+          <div id="hostBannerSub" class="muted">Un equipo remoto está viendo esta pantalla.</div>
+        </div>
+      </div>
+      <div class="host-banner-actions">
+        <label class="inline-select">
+          Monitor:
+          <select id="hostScreenSelect"></select>
+        </label>
+        <button id="btnHostVoiceCall" class="btn btn-secondary" title="Llamada de voz">📞 Voz</button>
+        <button id="btnHostVideoCall" class="btn btn-secondary" title="Videollamada">📹 Video</button>
+        <button id="btnStopHosting" class="btn btn-danger">Desconectar sesión</button>
+      </div>
+    </section>
+
+    <div class="cards-grid">
+      <!-- Tarjeta: Este equipo -->
+      <section class="card">
+        <div class="card-header">
+          <h2>Este equipo</h2>
+          <span class="badge">Tu dirección</span>
+        </div>
+
+        <p class="muted">Comparte este ID con la persona que se conectará a tu equipo.</p>
+
+        <div class="id-box">
+          <span id="myIdDisplay" class="id-value">--- --- ---</span>
+          <button id="btnCopyId" class="btn btn-secondary">Copiar</button>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="unattended-box">
+          <div class="row-between">
+            <div>
+              <strong>Acceso desatendido</strong>
+              <div class="muted small">Permite conectarse sin confirmación manual usando contraseña.</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkUnattended" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div id="unattendedPassRow" class="pass-row hidden">
+            <input
+              type="password"
+              id="txtUnattendedPass"
+              placeholder="Define una contraseña segura"
+              autocomplete="new-password"
+            />
+            <button id="btnSaveUnattended" class="btn btn-secondary">Guardar</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tarjeta: Conectar a otro equipo -->
+      <section class="card">
+        <div class="card-header">
+          <h2>Controlar otro equipo</h2>
+          <span class="badge badge-accent">Saliente</span>
+        </div>
+
+        <p class="muted">Ingresa el ID de 9 dígitos del equipo remoto al que deseas conectarte.</p>
+
+        <form id="connectForm" class="connect-form">
+          <div class="field">
+            <label for="txtRemoteId">ID del equipo remoto</label>
+            <input
+              type="text"
+              id="txtRemoteId"
+              placeholder="Ej: 482 910 355"
+              maxlength="11"
+              required
+            />
+          </div>
+
+          <div class="field">
+            <label for="txtRemotePass">Contraseña (opcional, solo acceso desatendido)</label>
+            <input
+              type="password"
+              id="txtRemotePass"
+              placeholder="Déjalo vacío para pedir permiso en pantalla"
+            />
+          </div>
+
+          <div class="connect-actions">
+            <button type="submit" id="btnConnect" class="btn btn-primary btn-lg">
+              Conectar escritorio →
+            </button>
+            <button type="button" id="btnDashVoiceCall" class="btn btn-secondary btn-lg" title="Iniciar llamada de voz directa">
+              📞 Llamar
+            </button>
+            <button type="button" id="btnDashVideoCall" class="btn btn-secondary btn-lg" title="Iniciar videollamada directa">
+              📹 Video
+            </button>
+          </div>
+        </form>
+
+        <div id="connectingHint" class="hint hidden"></div>
+
+        <div class="divider"></div>
+
+        <div>
+          <div class="row-between">
+            <strong>Conexiones recientes</strong>
+          </div>
+          <div id="recentList" class="recent-list">
+            <div class="muted small">Aún no hay conexiones recientes.</div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Vista Visor Remoto -->
+  <section id="viewerView" class="viewer hidden">
+    <div class="viewer-toolbar">
+      <div class="viewer-left">
+        <span class="pulse-dot"></span>
+        <strong id="viewerPeerLabel">Conectado a --- --- ---</strong>
+        <span id="viewerStats" class="badge">WebRTC</span>
+      </div>
+
+      <div class="viewer-actions">
+        <label class="toggle-chip" title="Activar o pausar envío de mouse y teclado">
+          <input type="checkbox" id="chkControlEnabled" checked />
+          <span>Control activo</span>
+        </label>
+
+        <input type="file" id="fileInput" class="hidden" />
+        <button id="btnViewerVoiceCall" class="btn btn-secondary" title="Llamada de voz">📞 Voz</button>
+        <button id="btnViewerVideoCall" class="btn btn-secondary" title="Videollamada">📹 Video</button>
+        <button id="btnSendFile" class="btn btn-secondary">📤 Enviar archivo</button>
+        <button id="btnFullscreen" class="btn btn-secondary">⛶ Pantalla completa</button>
+        <button id="btnDisconnectViewer" class="btn btn-danger">Desconectar</button>
+      </div>
+    </div>
+
+    <div id="fileProgressBar" class="progress-bar hidden">
+      <div id="fileProgressFill" class="progress-fill"></div>
+      <span id="fileProgressText">Enviando archivo...</span>
+    </div>
+
+    <div id="videoStage" class="video-stage" tabindex="0">
+      <video id="remoteVideo" autoplay playsinline></video>
+      <div id="videoOverlay" class="video-overlay">Conectando video remoto...</div>
+    </div>
+  </section>
+
+  <!-- Modal: Solicitud Entrante -->
+  <div id="incomingModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3>Solicitud de conexión entrante</h3>
+      <p>
+        El equipo <strong id="incomingFromName">Equipo</strong>
+        (<code id="incomingFromId">000 000 000</code>) solicita conectarse a tu escritorio.
+      </p>
+
+      <div class="permissions-list">
+        <label>
+          <input type="checkbox" id="permControl" checked />
+          Permitir control de mouse y teclado
+        </label>
+        <label>
+          <input type="checkbox" id="permFiles" checked />
+          Permitir transferencia de archivos
+        </label>
+      </div>
+
+      <div class="modal-actions">
+        <button id="btnRejectIncoming" class="btn btn-danger">Rechazar</button>
+        <button id="btnAcceptIncoming" class="btn btn-primary">Aceptar conexión</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Ajustes -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3>Ajustes de conexión</h3>
+
+      <div class="field">
+        <label for="txtServerUrl">URL del servidor de señalización (WebSocket)</label>
+        <input type="text" id="txtServerUrl" placeholder="ws://localhost:8080" />
+        <span class="muted small">
+          En LAN usa la IP del servidor (ej. <code>ws://192.168.1.50:8080</code>). En Internet usa <code>wss://tu-dominio.com</code>.
+        </span>
+      </div>
+
+      <div class="field">
+        <label for="txtDeviceName">Nombre de este equipo</label>
+        <input type="text" id="txtDeviceName" placeholder="Mi PC" />
+      </div>
+
+      <div class="modal-actions">
+        <button id="btnCloseSettings" class="btn btn-ghost">Cancelar</button>
+        <button id="btnSaveSettings" class="btn btn-primary">Guardar y reconectar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Llamada Entrante -->
+  <div id="incomingCallModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <h3 id="incomingCallTitle">📞 Llamada entrante</h3>
+      <p>
+        <strong id="incomingCallName">Equipo</strong>
+        (<code id="incomingCallId">000 000 000</code>) te está llamando
+        (<span id="incomingCallMode">voz</span>).
+      </p>
+
+      <div class="modal-actions">
+        <button id="btnRejectCall" class="btn btn-danger">Rechazar</button>
+        <button id="btnAcceptCallAudio" class="btn btn-secondary">📞 Solo voz</button>
+        <button id="btnAcceptCallVideo" class="btn btn-primary">📹 Con video</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Panel Flotante: Llamada / Videollamada Activa -->
+  <aside id="callWidget" class="call-widget hidden">
+    <div class="call-header">
+      <div class="call-header-info">
+        <span class="pulse-dot"></span>
+        <div>
+          <div id="callPeerLabel" class="call-peer">En llamada</div>
+          <div id="callTimer" class="call-timer">00:00</div>
+        </div>
+      </div>
+      <button id="btnToggleCallMinimize" class="btn btn-ghost btn-sm" title="Minimizar/Expandir">▾</button>
+    </div>
+
+    <div id="callMediaBox" class="call-media-box">
+      <video id="callRemoteVideo" autoplay playsinline></video>
+      <audio id="callRemoteAudio" autoplay></audio>
+      <div id="callAudioPlaceholder" class="call-audio-placeholder">
+        <div class="call-avatar">🎙️</div>
+        <div id="callStatusLabel" class="muted small">Llamada de voz activa</div>
+      </div>
+      <video id="callLocalVideo" class="call-local-pip hidden" autoplay muted playsinline></video>
+    </div>
+
+    <div class="call-controls">
+      <button id="btnToggleMic" class="btn btn-secondary" title="Silenciar / Activar micrófono">🎤 Mic</button>
+      <button id="btnToggleCam" class="btn btn-secondary" title="Encender / Apagar cámara">📹 Cam</button>
+      <button id="btnHangupCall" class="btn btn-danger" title="Colgar llamada">📵 Colgar</button>
+    </div>
+  </aside>
+
+  <!-- Contenedor de notificaciones Toast -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

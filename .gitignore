@@ -1,0 +1,8 @@
+node_modules/
+server/node_modules/
+desktop/node_modules/
+desktop/dist/
+dist-installer/
+*.log
+.DS_Store
+Thumbs.db

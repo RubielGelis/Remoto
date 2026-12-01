@@ -1,0 +1,12 @@
+{
+  "name": "remotodesk-server",
+  "version": "1.0.0",
+  "description": "Servidor de señalización WebSocket para RemotoDesk",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
