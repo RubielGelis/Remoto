@@ -3,10 +3,20 @@
   let config = null;
   let ws = null;
   let reconnectTimer = null;
+  let mqttClient = null;
+  let mqttStatus = 'offline';
+  let lanInfo = { ips: [], port: 18080, started: false };
+  let lanPeers = [];
+  let tailscaleStatus = { installed: false, running: false, selfIp: '', peers: [] };
+  let connectTimeoutTimer = null;
 
   // Sesión saliente (Controller)
   let viewerPeerId = null;
   let viewerPc = null;
+  let viewerPendingCandidates = [];
+  let viewerDisconnectTimer = null;
+  let viewerStuckTimer = null;
+  let viewerHasRelay = false;
   let inputChannel = null;
   let fileChannel = null;
   let lastMouseMoveTs = 0;
@@ -15,9 +25,16 @@
   let pendingRequest = null;
   let hostPeerId = null;
   let hostPc = null;
+  let hostPendingCandidates = [];
+  let hostDisconnectTimer = null;
   let hostStream = null;
   let hostPermissions = { control: true, files: true };
   let availableScreens = [];
+
+  // Caché de credenciales TURN dinámicas (API)
+  let cachedTurnApiUrl = '';
+  let cachedTurnApiServers = [];
+  let cachedTurnApiTs = 0;
 
   // Recepción de archivos (Host)
   let incomingFileMeta = null;
@@ -29,6 +46,8 @@
   let callPeerId = null;
   let callMode = 'audio';
   let callPc = null;
+  let callPendingCandidates = [];
+  let callDisconnectTimer = null;
   let callLocalStream = null;
   let callRemoteStream = null;
   let callTimerInterval = null;
@@ -54,6 +73,11 @@
 
     myIdDisplay: document.getElementById('myIdDisplay'),
     btnCopyId: document.getElementById('btnCopyId'),
+    myLanIpDisplay: document.getElementById('myLanIpDisplay'),
+    btnCopyLanIp: document.getElementById('btnCopyLanIp'),
+    tailscaleInfoBar: document.getElementById('tailscaleInfoBar'),
+    myTailscaleIpDisplay: document.getElementById('myTailscaleIpDisplay'),
+    btnCopyTailscaleIp: document.getElementById('btnCopyTailscaleIp'),
     chkUnattended: document.getElementById('chkUnattended'),
     unattendedPassRow: document.getElementById('unattendedPassRow'),
     txtUnattendedPass: document.getElementById('txtUnattendedPass'),
@@ -66,6 +90,8 @@
     btnDashVoiceCall: document.getElementById('btnDashVoiceCall'),
     btnDashVideoCall: document.getElementById('btnDashVideoCall'),
     connectingHint: document.getElementById('connectingHint'),
+    btnRefreshLan: document.getElementById('btnRefreshLan'),
+    lanPeersList: document.getElementById('lanPeersList'),
     recentList: document.getElementById('recentList'),
 
     viewerView: document.getElementById('viewerView'),
@@ -94,8 +120,20 @@
     btnAcceptIncoming: document.getElementById('btnAcceptIncoming'),
 
     settingsModal: document.getElementById('settingsModal'),
+    selConnectionMode: document.getElementById('selConnectionMode'),
+    serverUrlField: document.getElementById('serverUrlField'),
     txtServerUrl: document.getElementById('txtServerUrl'),
     txtDeviceName: document.getElementById('txtDeviceName'),
+    settingsTailscaleStatus: document.getElementById('settingsTailscaleStatus'),
+    btnRefreshTailscaleSettings: document.getElementById('btnRefreshTailscaleSettings'),
+    txtTailscaleAuthKey: document.getElementById('txtTailscaleAuthKey'),
+    btnConnectTailscale: document.getElementById('btnConnectTailscale'),
+    txtTurnApiUrl: document.getElementById('txtTurnApiUrl'),
+    txtTurnUrl: document.getElementById('txtTurnUrl'),
+    txtTurnUser: document.getElementById('txtTurnUser'),
+    txtTurnPass: document.getElementById('txtTurnPass'),
+    btnTestTurn: document.getElementById('btnTestTurn'),
+    turnTestResult: document.getElementById('turnTestResult'),
     btnCloseSettings: document.getElementById('btnCloseSettings'),
     btnSaveSettings: document.getElementById('btnSaveSettings'),
 
@@ -147,10 +185,245 @@
     el.serverStatusText.textContent = text;
   }
 
-  function sendWS(payload) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(payload));
+  function updateConnectionStatusPill() {
+    const mode = (config && config.connectionMode) || 'auto';
+    if (mode === 'server') {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        setServerStatus('online', 'Servidor: En línea');
+      } else if (ws && ws.readyState === WebSocket.CONNECTING) {
+        setServerStatus('connecting', 'Conectando servidor...');
+      } else {
+        setServerStatus('offline', 'Servidor desconectado');
+      }
+      return;
     }
+
+    if (mode === 'lan') {
+      if (lanInfo.started) {
+        setServerStatus('online', 'LAN Directo (Sin servidor)');
+      } else {
+        setServerStatus('offline', 'LAN no disponible');
+      }
+      return;
+    }
+
+    // Modo 'auto': LAN directo + Tailscale Mesh + Internet P2P sin servidor propio
+    const tsReady = Boolean(tailscaleStatus && tailscaleStatus.running && tailscaleStatus.selfIp);
+    if (tsReady && lanInfo.started) {
+      setServerStatus('online', 'P2P + Tailscale Listo');
+    } else if (lanInfo.started && mqttStatus === 'online') {
+      setServerStatus('online', 'P2P Listo (LAN + Internet)');
+    } else if (lanInfo.started && mqttStatus === 'connecting') {
+      setServerStatus('online', 'LAN Listo · Conectando P2P...');
+    } else if (lanInfo.started) {
+      setServerStatus('online', 'LAN Listo (Sin servidor)');
+    } else if (mqttStatus === 'online') {
+      setServerStatus('online', 'Internet P2P Listo');
+    } else {
+      setServerStatus('connecting', 'Iniciando P2P...');
+    }
+  }
+
+  function toP2pEnvelope(payload) {
+    const typeMap = {
+      'connect-request': 'incoming-request',
+      'disconnect-session': 'session-ended',
+      'call-request': 'incoming-call',
+      'call-end': 'call-ended'
+    };
+    return {
+      ...payload,
+      type: typeMap[payload.type] || payload.type,
+      fromId: config.id,
+      fromName: config.name
+    };
+  }
+
+  async function sendWS(payload) {
+    const mode = (config && config.connectionMode) || 'auto';
+
+    // Modo servidor WebSocket propio (opcional)
+    if (mode === 'server') {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(payload));
+        return { ok: true, transport: 'server' };
+      }
+      return { ok: false, reason: 'No estás conectado al servidor WebSocket.' };
+    }
+
+    const targetId = normalizeId(payload.targetId);
+    if (!targetId || targetId.length !== 9) {
+      return { ok: false, reason: 'ID remoto inválido.' };
+    }
+
+    const p2pMsg = JSON.parse(JSON.stringify(toP2pEnvelope(payload)));
+
+    // 1. Intentar envío directo por Red Local (LAN / VPN) — cero servidor, cero Internet
+    try {
+      const lanRes = await window.remotoAPI.lanSend(targetId, p2pMsg);
+      if (lanRes && lanRes.sent) {
+        return { ok: true, transport: 'lan' };
+      }
+    } catch (err) {
+      console.warn('[LAN Send] Error:', err && err.message ? err.message : err);
+    }
+
+    // 2. En modo automático, si no está en LAN, usar señalización P2P por Internet sin servidor propio
+    if (mode === 'auto') {
+      if (mqttClient && mqttClient.isConnected()) {
+        const sent = mqttClient.sendToPeer(targetId, p2pMsg);
+        if (sent) {
+          return { ok: true, transport: 'internet-p2p' };
+        }
+      }
+      return {
+        ok: false,
+        reason:
+          'Equipo no encontrado en red local y la señalización P2P por Internet aún no está lista. Si está en tu LAN, prueba ingresando su IP local.'
+      };
+    }
+
+    return {
+      ok: false,
+      reason:
+        'Equipo no encontrado en red local. Verifica que RemotoDesk esté abierto en el otro equipo o ingresa su IP directa (ej: 192.168.1.50).'
+    };
+  }
+
+  function isDirectAddressInput(raw) {
+    const s = String(raw || '').trim();
+    return s.includes('.') || s.includes(':') || /^localhost$/i.test(s);
+  }
+
+  async function resolveTargetInput(rawInput) {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) {
+      throw new Error('Ingresa un ID de 9 dígitos o una IP local.');
+    }
+
+    if (isDirectAddressInput(trimmed)) {
+      const probed = await window.remotoAPI.lanProbeAddress(trimmed);
+      if (probed.id === config.id) {
+        throw new Error('No puedes conectarte a tu propia instancia.');
+      }
+      return { targetId: probed.id, label: `${probed.name} (${probed.ip})`, via: 'lan' };
+    }
+
+    const targetId = normalizeId(trimmed);
+    if (targetId.length !== 9) {
+      throw new Error('Ingresa un ID válido de 9 dígitos o una IP local (ej: 192.168.1.50).');
+    }
+    if (targetId === config.id) {
+      throw new Error('No puedes conectarte a tu propio ID en la misma instancia.');
+    }
+    return { targetId, label: formatId(targetId), via: 'auto' };
+  }
+
+  function renderLanInfo() {
+    if (!lanInfo || !lanInfo.started) {
+      el.myLanIpDisplay.textContent = 'No disponible';
+      return;
+    }
+    const primaryIp = lanInfo.ips && lanInfo.ips.length ? lanInfo.ips[0] : '127.0.0.1';
+    const portSuffix = lanInfo.port && lanInfo.port !== 18080 ? `:${lanInfo.port}` : '';
+    el.myLanIpDisplay.textContent = `${primaryIp}${portSuffix}`;
+  }
+
+  function renderTailscaleInfo() {
+    if (el.settingsTailscaleStatus) {
+      if (!tailscaleStatus || !tailscaleStatus.installed) {
+        el.settingsTailscaleStatus.textContent = '⚠️ Tailscale no detectado en este equipo';
+      } else if (tailscaleStatus.running && tailscaleStatus.selfIp) {
+        const onlineCount = Array.isArray(tailscaleStatus.peers)
+          ? tailscaleStatus.peers.filter((p) => p.online).length
+          : 0;
+        el.settingsTailscaleStatus.textContent = `✅ Activo · IP ${tailscaleStatus.selfIp} (${onlineCount} equipo${onlineCount === 1 ? '' : 's'} en línea)`;
+      } else {
+        el.settingsTailscaleStatus.textContent = '⚠️ Tailscale instalado, pero sin sesión iniciada';
+      }
+    }
+
+    if (!el.tailscaleInfoBar) return;
+    if (!tailscaleStatus || !tailscaleStatus.installed) {
+      el.tailscaleInfoBar.classList.add('hidden');
+      return;
+    }
+    el.tailscaleInfoBar.classList.remove('hidden');
+    if (tailscaleStatus.running && tailscaleStatus.selfIp) {
+      el.myTailscaleIpDisplay.textContent = tailscaleStatus.selfIp;
+      el.btnCopyTailscaleIp.disabled = false;
+    } else {
+      el.myTailscaleIpDisplay.textContent = 'Instalado (sin sesión)';
+      el.btnCopyTailscaleIp.disabled = true;
+    }
+  }
+
+  async function refreshTailscaleStatus() {
+    if (!window.remotoAPI || !window.remotoAPI.getTailscaleStatus) return;
+    try {
+      tailscaleStatus = await window.remotoAPI.getTailscaleStatus();
+      renderTailscaleInfo();
+      renderLanPeers(lanPeers);
+      updateConnectionStatusPill();
+    } catch {}
+  }
+
+  function renderLanPeers(peers) {
+    lanPeers = Array.isArray(peers) ? peers : [];
+    const tsPeers =
+      tailscaleStatus && tailscaleStatus.running && Array.isArray(tailscaleStatus.peers)
+        ? tailscaleStatus.peers.filter((p) => p.online)
+        : [];
+
+    if (!lanPeers.length && !tsPeers.length) {
+      el.lanPeersList.innerHTML =
+        '<div class="muted small">No se detectaron otros equipos en LAN ni en Tailscale. Pulsa 🔄 Buscar o escribe su IP directa.</div>';
+      return;
+    }
+    el.lanPeersList.innerHTML = '';
+
+    // 1. Equipos descubiertos en LAN
+    lanPeers.forEach((peer) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lan-peer-item';
+      const portText = peer.port && peer.port !== 18080 ? `:${peer.port}` : '';
+      btn.innerHTML = `
+        <div class="lan-peer-meta">
+          <span class="lan-peer-name"></span>
+          <span class="lan-peer-sub"></span>
+        </div>
+        <span class="lan-peer-tag">LAN</span>
+      `;
+      btn.querySelector('.lan-peer-name').textContent = peer.name || 'Equipo LAN';
+      btn.querySelector('.lan-peer-sub').textContent = `${formatId(peer.id)} · ${peer.ip}${portText}`;
+      btn.addEventListener('click', () => {
+        el.txtRemoteId.value = formatId(peer.id);
+        el.txtRemoteId.focus();
+      });
+      el.lanPeersList.appendChild(btn);
+    });
+
+    // 2. Equipos en línea en tu red Mesh Tailscale (conexión directa sin TURN)
+    tsPeers.forEach((peer) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lan-peer-item';
+      btn.innerHTML = `
+        <div class="lan-peer-meta">
+          <span class="lan-peer-name"></span>
+          <span class="lan-peer-sub"></span>
+        </div>
+        <span class="lan-peer-tag">TAILSCALE</span>
+      `;
+      btn.querySelector('.lan-peer-name').textContent = peer.name || 'Equipo Tailscale';
+      btn.querySelector('.lan-peer-sub').textContent = `${peer.ip}${peer.os ? ' · ' + peer.os : ''}`;
+      btn.addEventListener('click', () => {
+        el.txtRemoteId.value = peer.ip;
+        el.txtRemoteId.focus();
+      });
+      el.lanPeersList.appendChild(btn);
+    });
   }
 
   function renderRecentPeers() {
@@ -181,18 +454,112 @@
     renderRecentPeers();
   }
 
-  // ==================== Señalización WebSocket ====================
-  function connectSignaling() {
+  // ==================== Señalización Unificada (Sin Servidor + Servidor Opcional) ====================
+  async function handleSignalingMessage(msg) {
+    if (!msg || !msg.type) return;
+
+    switch (msg.type) {
+      case 'registered': {
+        if (msg.id !== config.id) {
+          config = await window.remotoAPI.saveConfig({ id: msg.id });
+        }
+        el.myIdDisplay.textContent = formatId(config.id);
+        updateConnectionStatusPill();
+        break;
+      }
+
+      case 'connect-error': {
+        hideConnectingHint();
+        toast(msg.reason || 'No se pudo conectar.', 'error');
+        break;
+      }
+
+      case 'incoming-request': {
+        handleIncomingRequest(msg);
+        break;
+      }
+
+      case 'connect-response': {
+        handleConnectResponse(msg);
+        break;
+      }
+
+      case 'signal': {
+        await handleSignal(msg.fromId, msg.data);
+        break;
+      }
+
+      case 'session-ended':
+      case 'peer-disconnected': {
+        if (viewerPeerId && msg.fromId === viewerPeerId) {
+          toast(msg.reason || 'Sesión remota finalizada.');
+          closeViewerSession(false);
+        }
+        if (hostPeerId && msg.fromId === hostPeerId) {
+          toast(msg.reason || 'El equipo controlador se desconectó.');
+          closeHostSession(false);
+        }
+        break;
+      }
+
+      case 'call-error': {
+        toast(msg.reason || 'No se pudo iniciar la llamada.', 'error');
+        endCall(false);
+        break;
+      }
+
+      case 'incoming-call': {
+        handleIncomingCall(msg);
+        break;
+      }
+
+      case 'call-response': {
+        await handleCallResponse(msg);
+        break;
+      }
+
+      case 'call-signal': {
+        await handleCallSignal(msg.fromId, msg.data);
+        break;
+      }
+
+      case 'call-ended': {
+        if (callPeerId && msg.fromId === callPeerId) {
+          toast(msg.reason || 'La llamada ha finalizado.');
+          endCall(false);
+        } else if (pendingCall && msg.fromId === pendingCall.fromId) {
+          pendingCall = null;
+          el.incomingCallModal.classList.add('hidden');
+          toast('La llamada fue cancelada.');
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  function stopCustomServerWS() {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
     if (ws) {
-      try { ws.close(); } catch {}
+      try {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.close();
+      } catch {}
       ws = null;
     }
+  }
 
-    setServerStatus('connecting', 'Conectando...');
+  function connectCustomServerWS() {
+    stopCustomServerWS();
+    setServerStatus('connecting', 'Conectando servidor...');
     try {
       ws = new WebSocket(config.serverUrl);
     } catch (err) {
@@ -202,7 +569,10 @@
     }
 
     ws.onopen = () => {
-      sendWS({ type: 'register', id: config.id, name: config.name });
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'register', id: config.id, name: config.name }));
+      }
+      updateConnectionStatusPill();
     };
 
     ws.onmessage = async (event) => {
@@ -212,97 +582,56 @@
       } catch {
         return;
       }
-
-      switch (msg.type) {
-        case 'registered': {
-          if (msg.id !== config.id) {
-            config = await window.remotoAPI.saveConfig({ id: msg.id });
-          }
-          el.myIdDisplay.textContent = formatId(config.id);
-          setServerStatus('online', 'En línea');
-          break;
-        }
-
-        case 'connect-error': {
-          hideConnectingHint();
-          toast(msg.reason || 'No se pudo conectar.', 'error');
-          break;
-        }
-
-        case 'incoming-request': {
-          handleIncomingRequest(msg);
-          break;
-        }
-
-        case 'connect-response': {
-          handleConnectResponse(msg);
-          break;
-        }
-
-        case 'signal': {
-          await handleSignal(msg.fromId, msg.data);
-          break;
-        }
-
-        case 'session-ended':
-        case 'peer-disconnected': {
-          if (viewerPeerId && msg.fromId === viewerPeerId) {
-            toast(msg.reason || 'Sesión remota finalizada.');
-            closeViewerSession(false);
-          }
-          if (hostPeerId && msg.fromId === hostPeerId) {
-            toast(msg.reason || 'El equipo controlador se desconectó.');
-            closeHostSession(false);
-          }
-          break;
-        }
-
-        case 'call-error': {
-          toast(msg.reason || 'No se pudo iniciar la llamada.', 'error');
-          endCall(false);
-          break;
-        }
-
-        case 'incoming-call': {
-          handleIncomingCall(msg);
-          break;
-        }
-
-        case 'call-response': {
-          await handleCallResponse(msg);
-          break;
-        }
-
-        case 'call-signal': {
-          await handleCallSignal(msg.fromId, msg.data);
-          break;
-        }
-
-        case 'call-ended': {
-          if (callPeerId && msg.fromId === callPeerId) {
-            toast(msg.reason || 'La llamada ha finalizado.');
-            endCall(false);
-          } else if (pendingCall && msg.fromId === pendingCall.fromId) {
-            pendingCall = null;
-            el.incomingCallModal.classList.add('hidden');
-            toast('La llamada fue cancelada.');
-          }
-          break;
-        }
-
-        default:
-          break;
-      }
+      await handleSignalingMessage(msg);
     };
 
     ws.onclose = () => {
-      setServerStatus('offline', 'Sin conexión');
-      reconnectTimer = setTimeout(connectSignaling, 3500);
+      updateConnectionStatusPill();
+      if (config.connectionMode === 'server') {
+        reconnectTimer = setTimeout(connectCustomServerWS, 3500);
+      }
     };
 
     ws.onerror = () => {
-      setServerStatus('offline', 'Error de conexión');
+      updateConnectionStatusPill();
     };
+  }
+
+  function connectSignaling() {
+    const mode = config.connectionMode || 'auto';
+
+    // Detener transportes previos que no correspondan al modo actual
+    if (mode !== 'server') {
+      stopCustomServerWS();
+    }
+    if (mode !== 'auto' && mqttClient) {
+      mqttClient.stop();
+      mqttStatus = 'offline';
+    }
+
+    if (mode === 'server') {
+      connectCustomServerWS();
+      return;
+    }
+
+    if (mode === 'auto') {
+      if (!mqttClient && window.MqttSignalingClient) {
+        mqttClient = new window.MqttSignalingClient({
+          onStatus: (st) => {
+            mqttStatus = st;
+            updateConnectionStatusPill();
+          },
+          onMessage: (msg) => {
+            handleSignalingMessage(msg);
+          }
+        });
+      }
+      if (mqttClient) {
+        mqttClient.start({ id: config.id, name: config.name });
+      }
+    }
+
+    updateConnectionStatusPill();
   }
 
   // ==================== Lado HOST (Equipo Controlado) ====================
@@ -366,6 +695,76 @@
     });
   }
 
+  function isRelayCandidate(cand) {
+    if (!cand) return false;
+    if (cand.type === 'relay') return true;
+    const str = typeof cand === 'string' ? cand : cand.candidate || '';
+    return /\btyp\s+relay\b/i.test(str);
+  }
+
+  function hasConfiguredTurn(rtcConfig) {
+    const list = (rtcConfig && rtcConfig.iceServers) || [];
+    return list.some((s) => {
+      const urls = Array.isArray(s?.urls) ? s.urls : [s?.urls];
+      return urls.some((u) => typeof u === 'string' && /^turns?:/i.test(u.trim()));
+    });
+  }
+
+  async function buildRtcConfig(overrideCfg = null, forceRefreshApi = false) {
+    const cfg = overrideCfg || config || {};
+    const servers = [];
+
+    // 1. API TURN dinámica (ej. Metered.ca)
+    const apiUrl = String(cfg.turnApiUrl || '').trim();
+    if (apiUrl && window.remotoAPI && window.remotoAPI.fetchTurnCredentials) {
+      const cacheFresh =
+        !forceRefreshApi &&
+        cachedTurnApiUrl === apiUrl &&
+        cachedTurnApiServers.length > 0 &&
+        Date.now() - cachedTurnApiTs < 5 * 60 * 1000;
+
+      if (cacheFresh) {
+        servers.push(...cachedTurnApiServers);
+      } else {
+        try {
+          const res = await window.remotoAPI.fetchTurnCredentials(apiUrl);
+          if (res && res.ok && Array.isArray(res.iceServers) && res.iceServers.length) {
+            cachedTurnApiUrl = apiUrl;
+            cachedTurnApiServers = res.iceServers;
+            cachedTurnApiTs = Date.now();
+            servers.push(...res.iceServers);
+          } else if (res && res.error) {
+            console.warn('[TURN API] Error:', res.error);
+          }
+        } catch (err) {
+          console.warn('[TURN API] Fallo al obtener credenciales:', err && err.message ? err.message : err);
+        }
+      }
+    }
+
+    // 2. Servidor(es) TURN manuales (acepta una o varias URLs separadas por coma o salto de línea)
+    const rawTurnUrls = String(cfg.customTurnUrl || '')
+      .split(/[\n,]+/)
+      .map((u) => u.trim())
+      .filter(Boolean);
+
+    if (rawTurnUrls.length > 0) {
+      const entry = { urls: rawTurnUrls.length === 1 ? rawTurnUrls[0] : rawTurnUrls };
+      if (cfg.customTurnUser) entry.username = cfg.customTurnUser;
+      if (cfg.customTurnPass) entry.credential = cfg.customTurnPass;
+      servers.push(entry);
+    }
+
+    // 3. Servidores STUN base (para conexión P2P directa cuando el NAT lo permite)
+    const baseServers = Array.isArray(cfg.iceServers) ? cfg.iceServers : [];
+    servers.push(...baseServers);
+
+    return {
+      iceServers: servers,
+      iceCandidatePoolSize: 4
+    };
+  }
+
   async function acceptIncomingConnection(fromId, fromName, permissions) {
     try {
       availableScreens = await window.remotoAPI.getScreens();
@@ -386,7 +785,13 @@
       hostPeerId = fromId;
       hostPermissions = permissions;
 
-      hostPc = new RTCPeerConnection({ iceServers: config.iceServers });
+      const rtcConfig = await buildRtcConfig();
+      hostPc = new RTCPeerConnection(rtcConfig);
+      hostPendingCandidates = [];
+      if (hostDisconnectTimer) {
+        clearTimeout(hostDisconnectTimer);
+        hostDisconnectTimer = null;
+      }
       hostStream.getTracks().forEach((track) => hostPc.addTrack(track, hostStream));
 
       hostPc.onicecandidate = (e) => {
@@ -394,13 +799,29 @@
           sendWS({
             type: 'signal',
             targetId: hostPeerId,
-            data: { kind: 'ice-candidate', candidate: e.candidate }
+            data: { kind: 'ice-candidate', candidate: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate }
           });
         }
       };
 
       hostPc.onconnectionstatechange = () => {
-        if (hostPc && ['failed', 'disconnected', 'closed'].includes(hostPc.connectionState)) {
+        if (!hostPc) return;
+        const st = hostPc.connectionState;
+        if (st === 'connected') {
+          if (hostDisconnectTimer) {
+            clearTimeout(hostDisconnectTimer);
+            hostDisconnectTimer = null;
+          }
+        } else if (st === 'disconnected') {
+          if (!hostDisconnectTimer) {
+            hostDisconnectTimer = setTimeout(() => {
+              hostDisconnectTimer = null;
+              if (hostPc && hostPc.connectionState === 'disconnected') {
+                closeHostSession(false);
+              }
+            }, 8000);
+          }
+        } else if (st === 'failed' || st === 'closed') {
           closeHostSession(false);
         }
       };
@@ -481,6 +902,10 @@
   }
 
   function closeHostSession(notifyPeer = true) {
+    if (hostDisconnectTimer) {
+      clearTimeout(hostDisconnectTimer);
+      hostDisconnectTimer = null;
+    }
     if (notifyPeer && hostPeerId) {
       sendWS({
         type: 'disconnect-session',
@@ -510,6 +935,10 @@
   }
 
   function hideConnectingHint() {
+    if (connectTimeoutTimer) {
+      clearTimeout(connectTimeoutTimer);
+      connectTimeoutTimer = null;
+    }
     el.connectingHint.classList.add('hidden');
     el.btnConnect.disabled = false;
   }
@@ -537,7 +966,20 @@
   }
 
   async function startViewerWebRTC(targetId) {
-    viewerPc = new RTCPeerConnection({ iceServers: config.iceServers });
+    const rtcConfig = await buildRtcConfig();
+    const turnConfigured = hasConfiguredTurn(rtcConfig);
+    viewerHasRelay = false;
+    if (viewerDisconnectTimer) {
+      clearTimeout(viewerDisconnectTimer);
+      viewerDisconnectTimer = null;
+    }
+    if (viewerStuckTimer) {
+      clearTimeout(viewerStuckTimer);
+      viewerStuckTimer = null;
+    }
+
+    viewerPc = new RTCPeerConnection(rtcConfig);
+    viewerPendingCandidates = [];
 
     // Recibir video remoto (sin enviar cámara/micrófono local)
     viewerPc.addTransceiver('video', { direction: 'recvonly' });
@@ -558,28 +1000,102 @@
     };
 
     viewerPc.ontrack = (event) => {
-      if (event.streams && event.streams[0]) {
-        el.remoteVideo.srcObject = event.streams[0];
+      const stream = (event.streams && event.streams[0]) || new MediaStream([event.track]);
+      el.remoteVideo.srcObject = stream;
+      el.videoOverlay.textContent = 'Conectando flujo de video (esperando frames)...';
+      const hideOnFrame = () => {
+        if (viewerStuckTimer) {
+          clearTimeout(viewerStuckTimer);
+          viewerStuckTimer = null;
+        }
         el.videoOverlay.classList.add('hidden');
         el.videoStage.focus();
-      }
+      };
+      el.remoteVideo.onloadeddata = hideOnFrame;
+      el.remoteVideo.onplaying = hideOnFrame;
+      el.remoteVideo.play().catch(() => {});
     };
 
     viewerPc.onicecandidate = (e) => {
       if (e.candidate && viewerPeerId) {
+        if (isRelayCandidate(e.candidate)) {
+          viewerHasRelay = true;
+        }
         sendWS({
           type: 'signal',
           targetId: viewerPeerId,
-          data: { kind: 'ice-candidate', candidate: e.candidate }
+          data: { kind: 'ice-candidate', candidate: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate }
         });
+      }
+    };
+
+    viewerPc.oniceconnectionstatechange = () => {
+      if (!viewerPc) return;
+      const iceState = viewerPc.iceConnectionState;
+      el.viewerStats.textContent = `WebRTC: ${iceState}`;
+      if (iceState === 'checking') {
+        el.videoOverlay.textContent = 'Negociando conexión directa / relay TURN...';
+        if (!viewerStuckTimer) {
+          viewerStuckTimer = setTimeout(() => {
+            viewerStuckTimer = null;
+            if (viewerPc && !['connected', 'completed'].includes(viewerPc.iceConnectionState)) {
+              if (!viewerHasRelay) {
+                el.videoOverlay.textContent = turnConfigured
+                  ? 'No se obtuvo ruta TURN relay (verifica credenciales/firewall en ⚙️ Ajustes).'
+                  : 'No se pudo conectar entre redes distintas. Conéctate usando la IP Tailscale (100.x.y.z) del equipo remoto.';
+              } else {
+                el.videoOverlay.textContent =
+                  'La negociación WebRTC está tardando más de lo normal. Verifica Tailscale o el firewall e intenta reconectar.';
+              }
+              el.videoOverlay.classList.remove('hidden');
+            }
+          }, 12000);
+        }
+      } else if (iceState === 'connected' || iceState === 'completed') {
+        if (viewerStuckTimer) {
+          clearTimeout(viewerStuckTimer);
+          viewerStuckTimer = null;
+        }
+      } else if (iceState === 'failed') {
+        if (viewerStuckTimer) {
+          clearTimeout(viewerStuckTimer);
+          viewerStuckTimer = null;
+        }
+        el.videoOverlay.textContent = viewerHasRelay
+          ? 'Error NAT/Firewall: el relay TURN no pudo completar la conexión.'
+          : 'Error NAT/Firewall entre redes distintas: asegúrate de que Tailscale esté activo y conéctate usando la IP Tailscale (100.x.y.z).';
+        el.videoOverlay.classList.remove('hidden');
       }
     };
 
     viewerPc.onconnectionstatechange = () => {
       if (!viewerPc) return;
-      el.viewerStats.textContent = `WebRTC: ${viewerPc.connectionState}`;
-      if (['failed', 'disconnected', 'closed'].includes(viewerPc.connectionState)) {
-        toast('Se perdió la conexión WebRTC.', 'error');
+      const st = viewerPc.connectionState;
+      el.viewerStats.textContent = `WebRTC: ${st}`;
+      if (st === 'connected') {
+        if (viewerDisconnectTimer) {
+          clearTimeout(viewerDisconnectTimer);
+          viewerDisconnectTimer = null;
+        }
+      } else if (st === 'disconnected') {
+        el.videoOverlay.textContent = 'Conexión inestable, intentando recuperar...';
+        el.videoOverlay.classList.remove('hidden');
+        if (!viewerDisconnectTimer) {
+          viewerDisconnectTimer = setTimeout(() => {
+            viewerDisconnectTimer = null;
+            if (viewerPc && viewerPc.connectionState === 'disconnected') {
+              toast('Se perdió la conexión WebRTC.', 'error');
+              closeViewerSession(false);
+            }
+          }, 8000);
+        }
+      } else if (st === 'failed' || st === 'closed') {
+        toast(
+          viewerHasRelay
+            ? 'No se pudo establecer la conexión WebRTC.'
+            : 'No se pudo conectar entre redes distintas. Configura un servidor TURN en ⚙️ Ajustes.',
+          'error'
+        );
         closeViewerSession(false);
       }
     };
@@ -590,8 +1106,20 @@
     sendWS({
       type: 'signal',
       targetId,
-      data: { kind: 'offer', sdp: viewerPc.localDescription }
+      data: {
+        kind: 'offer',
+        sdp: viewerPc.localDescription.toJSON ? viewerPc.localDescription.toJSON() : viewerPc.localDescription
+      }
     });
+  }
+
+  async function flushPendingCandidates(pc, queue) {
+    while (queue.length > 0) {
+      const cand = queue.shift();
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(cand));
+      } catch {}
+    }
   }
 
   async function handleSignal(fromId, data) {
@@ -599,26 +1127,54 @@
 
     if (data.kind === 'offer' && hostPc && fromId === hostPeerId) {
       await hostPc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      await flushPendingCandidates(hostPc, hostPendingCandidates);
       const answer = await hostPc.createAnswer();
       await hostPc.setLocalDescription(answer);
       sendWS({
         type: 'signal',
         targetId: fromId,
-        data: { kind: 'answer', sdp: hostPc.localDescription }
+        data: {
+          kind: 'answer',
+          sdp: hostPc.localDescription.toJSON ? hostPc.localDescription.toJSON() : hostPc.localDescription
+        }
       });
     } else if (data.kind === 'answer' && viewerPc && fromId === viewerPeerId) {
       await viewerPc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      await flushPendingCandidates(viewerPc, viewerPendingCandidates);
     } else if (data.kind === 'ice-candidate' && data.candidate) {
-      const targetPc = fromId === hostPeerId ? hostPc : fromId === viewerPeerId ? viewerPc : null;
-      if (targetPc) {
-        try {
-          await targetPc.addIceCandidate(new RTCIceCandidate(data.candidate));
-        } catch {}
+      if (fromId === hostPeerId && hostPc) {
+        if (hostPc.remoteDescription && hostPc.remoteDescription.type) {
+          try {
+            await hostPc.addIceCandidate(new RTCIceCandidate(data.candidate));
+          } catch {}
+        } else {
+          hostPendingCandidates.push(data.candidate);
+        }
+      } else if (fromId === viewerPeerId && viewerPc) {
+        if (isRelayCandidate(data.candidate)) {
+          viewerHasRelay = true;
+        }
+        if (viewerPc.remoteDescription && viewerPc.remoteDescription.type) {
+          try {
+            await viewerPc.addIceCandidate(new RTCIceCandidate(data.candidate));
+          } catch {}
+        } else {
+          viewerPendingCandidates.push(data.candidate);
+        }
       }
     }
   }
 
   function closeViewerSession(notifyPeer = true) {
+    if (viewerDisconnectTimer) {
+      clearTimeout(viewerDisconnectTimer);
+      viewerDisconnectTimer = null;
+    }
+    if (viewerStuckTimer) {
+      clearTimeout(viewerStuckTimer);
+      viewerStuckTimer = null;
+    }
+    viewerHasRelay = false;
     if (notifyPeer && viewerPeerId) {
       sendWS({
         type: 'disconnect-session',
@@ -851,8 +1407,14 @@
     updateCallMediaUI();
   }
 
-  function createCallPeerConnection(targetId) {
-    callPc = new RTCPeerConnection({ iceServers: config.iceServers });
+  async function createCallPeerConnection(targetId) {
+    const rtcConfig = await buildRtcConfig();
+    if (callDisconnectTimer) {
+      clearTimeout(callDisconnectTimer);
+      callDisconnectTimer = null;
+    }
+    callPc = new RTCPeerConnection(rtcConfig);
+    callPendingCandidates = [];
     callRemoteStream = new MediaStream();
     el.callRemoteVideo.srcObject = callRemoteStream;
     el.callRemoteAudio.srcObject = callRemoteStream;
@@ -877,17 +1439,33 @@
         sendWS({
           type: 'call-signal',
           targetId,
-          data: { kind: 'ice-candidate', candidate: e.candidate }
+          data: { kind: 'ice-candidate', candidate: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate }
         });
       }
     };
 
     callPc.onconnectionstatechange = () => {
       if (!callPc) return;
-      if (callPc.connectionState === 'connected') {
+      const st = callPc.connectionState;
+      if (st === 'connected') {
+        if (callDisconnectTimer) {
+          clearTimeout(callDisconnectTimer);
+          callDisconnectTimer = null;
+        }
         el.callStatusLabel.textContent = 'Llamada de voz activa';
         startCallTimer();
-      } else if (['failed', 'disconnected', 'closed'].includes(callPc.connectionState)) {
+      } else if (st === 'disconnected') {
+        el.callStatusLabel.textContent = 'Reconectando llamada...';
+        if (!callDisconnectTimer) {
+          callDisconnectTimer = setTimeout(() => {
+            callDisconnectTimer = null;
+            if (callPc && callPc.connectionState === 'disconnected') {
+              toast('La llamada se desconectó.');
+              endCall(false);
+            }
+          }, 8000);
+        }
+      } else if (st === 'failed' || st === 'closed') {
         toast('La llamada se desconectó.');
         endCall(false);
       }
@@ -895,20 +1473,20 @@
   }
 
   async function startOutgoingCall(rawTargetId, mode) {
-    const targetId = normalizeId(rawTargetId);
-    if (targetId.length !== 9) {
-      toast('Ingresa un ID válido de 9 dígitos para llamar.', 'error');
-      return;
-    }
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      toast('No estás conectado al servidor de señalización.', 'error');
-      return;
-    }
     if (callPeerId) {
       toast('Ya tienes una llamada en curso.', 'error');
       return;
     }
 
+    let resolved;
+    try {
+      resolved = await resolveTargetInput(rawTargetId);
+    } catch (err) {
+      toast(err.message, 'error');
+      return;
+    }
+
+    const targetId = resolved.targetId;
     try {
       callMode = mode;
       callPeerId = targetId;
@@ -918,7 +1496,11 @@
       el.callLocalVideo.srcObject = callLocalStream;
       openCallWidget(targetId, 'Llamando...');
 
-      sendWS({ type: 'call-request', targetId, mode });
+      const res = await sendWS({ type: 'call-request', targetId, mode });
+      if (!res || !res.ok) {
+        toast((res && res.reason) || 'No se pudo contactar al equipo remoto.', 'error');
+        endCall(false);
+      }
     } catch (err) {
       toast('No se pudo acceder al micrófono/cámara: ' + err.message, 'error');
       endCall(false);
@@ -960,7 +1542,7 @@
       callLocalStream = await acquireCallMedia(answerMode);
       el.callLocalVideo.srcObject = callLocalStream;
 
-      createCallPeerConnection(req.fromId);
+      await createCallPeerConnection(req.fromId);
       openCallWidget(req.fromId, 'Conectando...');
 
       sendWS({
@@ -990,7 +1572,7 @@
     }
 
     el.callTimer.textContent = 'Conectando...';
-    createCallPeerConnection(callPeerId);
+    await createCallPeerConnection(callPeerId);
     const offer = await callPc.createOffer();
     await callPc.setLocalDescription(offer);
     sendWS({
@@ -1005,19 +1587,25 @@
 
     if (data.kind === 'offer') {
       await callPc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      await flushPendingCandidates(callPc, callPendingCandidates);
       const answer = await callPc.createAnswer();
       await callPc.setLocalDescription(answer);
       sendWS({
         type: 'call-signal',
         targetId: fromId,
-        data: { kind: 'answer', sdp: callPc.localDescription }
+        data: { kind: 'answer', sdp: callPc.localDescription.toJSON ? callPc.localDescription.toJSON() : callPc.localDescription }
       });
     } else if (data.kind === 'answer') {
       await callPc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+      await flushPendingCandidates(callPc, callPendingCandidates);
     } else if (data.kind === 'ice-candidate' && data.candidate) {
-      try {
-        await callPc.addIceCandidate(new RTCIceCandidate(data.candidate));
-      } catch {}
+      if (callPc.remoteDescription && callPc.remoteDescription.type) {
+        try {
+          await callPc.addIceCandidate(new RTCIceCandidate(data.candidate));
+        } catch {}
+      } else {
+        callPendingCandidates.push(data.candidate);
+      }
     }
   }
 
@@ -1067,6 +1655,10 @@
   }
 
   function endCall(notifyPeer = true) {
+    if (callDisconnectTimer) {
+      clearTimeout(callDisconnectTimer);
+      callDisconnectTimer = null;
+    }
     if (notifyPeer && callPeerId) {
       sendWS({
         type: 'call-end',
@@ -1106,6 +1698,37 @@
     }
   });
 
+  el.btnCopyLanIp.addEventListener('click', async () => {
+    const ipText = el.myLanIpDisplay.textContent;
+    if (!ipText || ipText === 'Detectando...' || ipText === 'No disponible') return;
+    try {
+      await navigator.clipboard.writeText(ipText);
+      toast(`IP local copiada: ${ipText}`, 'success');
+    } catch {
+      toast(`IP local: ${ipText}`);
+    }
+  });
+
+  if (el.btnCopyTailscaleIp) {
+    el.btnCopyTailscaleIp.addEventListener('click', async () => {
+      const ipText = tailscaleStatus && tailscaleStatus.selfIp;
+      if (!ipText) return;
+      try {
+        await navigator.clipboard.writeText(ipText);
+        toast(`IP Tailscale copiada: ${ipText}`, 'success');
+      } catch {
+        toast(`IP Tailscale: ${ipText}`);
+      }
+    });
+  }
+
+  el.btnRefreshLan.addEventListener('click', async () => {
+    const peers = await window.remotoAPI.lanDiscover();
+    renderLanPeers(peers);
+    await refreshTailscaleStatus();
+    toast('Buscando equipos en LAN y Tailscale...');
+  });
+
   el.chkUnattended.addEventListener('change', async () => {
     const enabled = el.chkUnattended.checked;
     el.unattendedPassRow.classList.toggle('hidden', !enabled);
@@ -1129,26 +1752,48 @@
   });
 
   el.txtRemoteId.addEventListener('input', () => {
-    el.txtRemoteId.value = formatId(el.txtRemoteId.value);
+    const val = el.txtRemoteId.value;
+    // Solo formatear como ID de 9 dígitos si no parece una IP o hostname
+    if (/^[\d\s]*$/.test(val)) {
+      el.txtRemoteId.value = formatId(val);
+    }
   });
 
-  el.connectForm.addEventListener('submit', (e) => {
+  el.connectForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const targetId = normalizeId(el.txtRemoteId.value);
-    if (targetId.length !== 9) {
-      toast('Ingresa un ID válido de 9 dígitos.', 'error');
+    let resolved;
+    try {
+      showConnectingHint('Buscando equipo remoto...');
+      resolved = await resolveTargetInput(el.txtRemoteId.value);
+    } catch (err) {
+      hideConnectingHint();
+      toast(err.message, 'error');
       return;
     }
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      toast('No estás conectado al servidor de señalización.', 'error');
-      return;
-    }
-    showConnectingHint(`Solicitando conexión con ${formatId(targetId)}... esperando respuesta.`);
-    sendWS({
+
+    showConnectingHint(`Solicitando conexión con ${resolved.label}... esperando respuesta.`);
+    const res = await sendWS({
       type: 'connect-request',
-      targetId,
+      targetId: resolved.targetId,
       password: el.txtRemotePass.value
     });
+
+    if (!res || !res.ok) {
+      hideConnectingHint();
+      toast((res && res.reason) || 'No se pudo enviar la solicitud de conexión.', 'error');
+      return;
+    }
+
+    if (connectTimeoutTimer) clearTimeout(connectTimeoutTimer);
+    connectTimeoutTimer = setTimeout(() => {
+      if (!viewerPeerId) {
+        hideConnectingHint();
+        toast(
+          'No hubo respuesta del equipo remoto. Verifica que el ID/IP sea correcto y que RemotoDesk esté abierto.',
+          'error'
+        );
+      }
+    }, 20000);
   });
 
   el.btnAcceptIncoming.addEventListener('click', async () => {
@@ -1217,10 +1862,149 @@
     window.remotoAPI.openDownloadsFolder();
   });
 
+  function syncSettingsModeUI() {
+    const isCustomServer = el.selConnectionMode.value === 'server';
+    el.serverUrlField.classList.toggle('hidden', !isCustomServer);
+  }
+
+  el.selConnectionMode.addEventListener('change', syncSettingsModeUI);
+
   el.btnSettings.addEventListener('click', () => {
+    el.selConnectionMode.value = config.connectionMode || 'auto';
     el.txtServerUrl.value = config.serverUrl;
     el.txtDeviceName.value = config.name;
+    el.txtTurnApiUrl.value = config.turnApiUrl || '';
+    el.txtTurnUrl.value = config.customTurnUrl || '';
+    el.txtTurnUser.value = config.customTurnUser || '';
+    el.txtTurnPass.value = config.customTurnPass || '';
+    el.turnTestResult.textContent = '';
+    syncSettingsModeUI();
+    renderTailscaleInfo();
+    refreshTailscaleStatus();
     el.settingsModal.classList.remove('hidden');
+  });
+
+  if (el.btnRefreshTailscaleSettings) {
+    el.btnRefreshTailscaleSettings.addEventListener('click', async () => {
+      el.btnRefreshTailscaleSettings.disabled = true;
+      el.settingsTailscaleStatus.textContent = 'Verificando Tailscale...';
+      await refreshTailscaleStatus();
+      el.btnRefreshTailscaleSettings.disabled = false;
+    });
+  }
+
+  if (el.btnConnectTailscale) {
+    el.btnConnectTailscale.addEventListener('click', async () => {
+      const key = (el.txtTailscaleAuthKey.value || '').trim();
+      if (!key) {
+        toast('Pega tu Auth Key de Tailscale (empieza por tskey-auth-...).', 'error');
+        el.txtTailscaleAuthKey.focus();
+        return;
+      }
+
+      el.btnConnectTailscale.disabled = true;
+      el.settingsTailscaleStatus.textContent = 'Instalando / conectando Tailscale (acepta el permiso de Windows)...';
+      try {
+        const res = await window.remotoAPI.connectTailscale(key);
+        if (res && res.status) {
+          tailscaleStatus = res.status;
+          renderTailscaleInfo();
+          renderLanPeers(lanPeers);
+          updateConnectionStatusPill();
+        }
+        if (res && res.ok) {
+          el.txtTailscaleAuthKey.value = '';
+          toast('Tailscale conectado correctamente.', 'success');
+        } else {
+          toast((res && res.error) || 'No se pudo conectar Tailscale.', 'error');
+        }
+      } catch (err) {
+        toast('Error al conectar Tailscale: ' + (err && err.message ? err.message : err), 'error');
+      } finally {
+        el.btnConnectTailscale.disabled = false;
+      }
+    });
+  }
+
+  el.btnTestTurn.addEventListener('click', async () => {
+    el.btnTestTurn.disabled = true;
+    el.turnTestResult.textContent = 'Probando STUN/TURN (máx. 6s)...';
+
+    let testPc = null;
+    try {
+      const draftCfg = {
+        ...config,
+        turnApiUrl: el.txtTurnApiUrl.value.trim(),
+        customTurnUrl: el.txtTurnUrl.value.trim(),
+        customTurnUser: el.txtTurnUser.value.trim(),
+        customTurnPass: el.txtTurnPass.value
+      };
+
+      const rtcConfig = await buildRtcConfig(draftCfg, true);
+      const turnConfigured = hasConfiguredTurn(rtcConfig);
+
+      const foundTypes = new Set();
+      const errors = [];
+
+      await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+
+        const timer = setTimeout(finish, 6000);
+        testPc = new RTCPeerConnection(rtcConfig);
+        testPc.createDataChannel('turn-test');
+
+        testPc.onicecandidate = (e) => {
+          if (!e.candidate) {
+            finish();
+            return;
+          }
+          const c = e.candidate;
+          const m = (c.candidate || '').match(/\btyp\s+(\w+)/i);
+          const type = c.type || (m ? m[1] : 'unknown');
+          foundTypes.add(type);
+          if (type === 'relay') {
+            finish();
+          }
+        };
+
+        testPc.onicecandidateerror = (e) => {
+          if (e && e.errorCode) {
+            errors.push(`${e.errorCode}`);
+          }
+        };
+
+        testPc
+          .createOffer()
+          .then((offer) => testPc.setLocalDescription(offer))
+          .catch(() => finish());
+      });
+
+      const typesList = Array.from(foundTypes).join(', ') || 'ninguno';
+      if (foundTypes.has('relay')) {
+        el.turnTestResult.textContent = '✅ TURN operativo (relay obtenido). Listo para conectar entre redes distintas.';
+      } else if (turnConfigured) {
+        const errHint = errors.length ? ` (códigos: ${Array.from(new Set(errors)).slice(0, 3).join(', ')})` : '';
+        el.turnTestResult.textContent = `⚠️ TURN no respondió (solo: ${typesList})${errHint}. Revisa URL/credenciales o API Key.`;
+      } else if (foundTypes.has('srflx')) {
+        el.turnTestResult.textContent =
+          'ℹ️ Solo STUN activo (sin TURN). Funciona en redes abiertas, pero puede fallar con NAT estricto o datos móviles.';
+      } else {
+        el.turnTestResult.textContent = '❌ No se obtuvieron candidatos públicos. Revisa tu conexión o firewall.';
+      }
+    } catch (err) {
+      el.turnTestResult.textContent = '❌ Error probando TURN: ' + (err && err.message ? err.message : err);
+    } finally {
+      if (testPc) {
+        try { testPc.close(); } catch {}
+      }
+      el.btnTestTurn.disabled = false;
+    }
   });
 
   el.btnCloseSettings.addEventListener('click', () => {
@@ -1228,11 +2012,30 @@
   });
 
   el.btnSaveSettings.addEventListener('click', async () => {
+    const connectionMode = el.selConnectionMode.value || 'auto';
     const serverUrl = el.txtServerUrl.value.trim() || 'ws://localhost:8080';
     const name = el.txtDeviceName.value.trim() || 'Mi Equipo';
-    config = await window.remotoAPI.saveConfig({ serverUrl, name });
+    const turnApiUrl = el.txtTurnApiUrl.value.trim();
+    const customTurnUrl = el.txtTurnUrl.value.trim();
+    const customTurnUser = el.txtTurnUser.value.trim();
+    const customTurnPass = el.txtTurnPass.value;
+
+    // Invalidar caché de API TURN para usar la nueva configuración de inmediato
+    cachedTurnApiUrl = '';
+    cachedTurnApiServers = [];
+    cachedTurnApiTs = 0;
+
+    config = await window.remotoAPI.saveConfig({
+      connectionMode,
+      serverUrl,
+      name,
+      turnApiUrl,
+      customTurnUrl,
+      customTurnUser,
+      customTurnPass
+    });
     el.settingsModal.classList.add('hidden');
-    toast('Configuración guardada. Reconectando...', 'success');
+    toast('Configuración guardada.', 'success');
     connectSignaling();
   });
 
@@ -1274,6 +2077,26 @@
     el.txtUnattendedPass.value = config.unattendedPassword || '';
     el.unattendedPassRow.classList.toggle('hidden', !config.unattendedEnabled);
     renderRecentPeers();
+
+    // Inicializar estado LAN P2P directo (sin servidor)
+    try {
+      lanInfo = await window.remotoAPI.lanGetInfo();
+      renderLanInfo();
+      const initialPeers = await window.remotoAPI.lanGetPeers();
+      renderLanPeers(initialPeers);
+    } catch {}
+
+    window.remotoAPI.onLanMessage((msg) => {
+      handleSignalingMessage(msg);
+    });
+    window.remotoAPI.onLanPeersUpdated((peers) => {
+      renderLanPeers(peers);
+    });
+
+    // Consultar estado de Tailscale Mesh (IP y equipos en línea)
+    await refreshTailscaleStatus();
+    setInterval(refreshTailscaleStatus, 20000);
+
     connectSignaling();
   }
 

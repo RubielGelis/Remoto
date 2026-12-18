@@ -68,6 +68,16 @@
           <button id="btnCopyId" class="btn btn-secondary">Copiar</button>
         </div>
 
+        <div class="lan-info-bar">
+          <span class="muted small">Red local (sin servidor): <code id="myLanIpDisplay">Detectando...</code></span>
+          <button id="btnCopyLanIp" class="btn btn-ghost btn-sm" title="Copiar dirección IP local">Copiar IP</button>
+        </div>
+
+        <div id="tailscaleInfoBar" class="lan-info-bar hidden">
+          <span class="muted small">Red Mesh (Tailscale): <code id="myTailscaleIpDisplay">No conectado</code></span>
+          <button id="btnCopyTailscaleIp" class="btn btn-ghost btn-sm" title="Copiar IP Tailscale">Copiar IP</button>
+        </div>
+
         <div class="divider"></div>
 
         <div class="unattended-box">
@@ -101,16 +111,16 @@
           <span class="badge badge-accent">Saliente</span>
         </div>
 
-        <p class="muted">Ingresa el ID de 9 dígitos del equipo remoto al que deseas conectarte.</p>
+        <p class="muted">Ingresa el ID de 9 dígitos o la IP local del equipo remoto al que deseas conectarte (no requiere servidor).</p>
 
         <form id="connectForm" class="connect-form">
           <div class="field">
-            <label for="txtRemoteId">ID del equipo remoto</label>
+            <label for="txtRemoteId">ID de 9 dígitos o IP local</label>
             <input
               type="text"
               id="txtRemoteId"
-              placeholder="Ej: 482 910 355"
-              maxlength="11"
+              placeholder="Ej: 482 910 355 o 192.168.1.50"
+              maxlength="64"
               required
             />
           </div>
@@ -138,6 +148,18 @@
         </form>
 
         <div id="connectingHint" class="hint hidden"></div>
+
+        <div class="divider"></div>
+
+        <div>
+          <div class="row-between">
+            <strong>Equipos en red local y Tailscale</strong>
+            <button type="button" id="btnRefreshLan" class="btn btn-ghost btn-sm" title="Buscar equipos en LAN y Tailscale">🔄 Buscar</button>
+          </div>
+          <div id="lanPeersList" class="lan-peers-list">
+            <div class="muted small">Buscando equipos con RemotoDesk en tu red...</div>
+          </div>
+        </div>
 
         <div class="divider"></div>
 
@@ -221,10 +243,22 @@
       <h3>Ajustes de conexión</h3>
 
       <div class="field">
+        <label for="selConnectionMode">Modo de conexión</label>
+        <select id="selConnectionMode" class="select-input">
+          <option value="auto">Sin servidor — Automático (LAN directo + Internet P2P)</option>
+          <option value="lan">Sin servidor — Solo Red Local (LAN / VPN)</option>
+          <option value="server">Servidor WebSocket propio (avanzado)</option>
+        </select>
+        <span class="muted small">
+          En modo <strong>Sin servidor</strong> los equipos se conectan directo por red local o por Internet sin levantar ningún servidor.
+        </span>
+      </div>
+
+      <div id="serverUrlField" class="field hidden">
         <label for="txtServerUrl">URL del servidor de señalización (WebSocket)</label>
         <input type="text" id="txtServerUrl" placeholder="ws://localhost:8080" />
         <span class="muted small">
-          En LAN usa la IP del servidor (ej. <code>ws://192.168.1.50:8080</code>). En Internet usa <code>wss://tu-dominio.com</code>.
+          Solo necesario si eliges "Servidor WebSocket propio" (ej. <code>ws://192.168.1.50:8080</code>).
         </span>
       </div>
 
@@ -232,6 +266,59 @@
         <label for="txtDeviceName">Nombre de este equipo</label>
         <input type="text" id="txtDeviceName" placeholder="Mi PC" />
       </div>
+
+      <div class="divider"></div>
+
+      <div class="field">
+        <label>Red Mesh (Tailscale) — Conexión entre redes distintas</label>
+        <div class="lan-info-bar" style="margin-top: 4px;">
+          <span id="settingsTailscaleStatus" class="muted small">Verificando Tailscale...</span>
+          <button type="button" id="btnRefreshTailscaleSettings" class="btn btn-secondary btn-sm">🔄 Verificar</button>
+        </div>
+        <div class="pass-row" style="margin-top: 8px;">
+          <input
+            type="password"
+            id="txtTailscaleAuthKey"
+            placeholder="Auth Key de Tailscale (tskey-auth-...)"
+            autocomplete="off"
+          />
+          <button type="button" id="btnConnectTailscale" class="btn btn-secondary">🔗 Instalar / Conectar</button>
+        </div>
+        <span class="muted small">
+          Pega tu Auth Key para instalar/conectar o reemplazar la clave en este equipo (pedirá permiso de administrador). Con Tailscale activo, selecciona el equipo con etiqueta <strong>TAILSCALE</strong> o escribe su IP <code>100.x.y.z</code>.
+        </span>
+      </div>
+
+      <details style="margin-top: 10px;">
+        <summary class="muted small" style="cursor: pointer; user-select: none;">
+          Opciones avanzadas: Servidor TURN propio (solo si no usas Tailscale)
+        </summary>
+        <div style="margin-top: 10px;">
+          <div class="field">
+            <label for="txtTurnApiUrl">API TURN dinámica (opcional)</label>
+            <input
+              type="text"
+              id="txtTurnApiUrl"
+              placeholder="https://tu-servidor/api/turn/credentials"
+            />
+          </div>
+
+          <div class="field">
+            <label for="txtTurnUrl">Servidor TURN manual (puedes separar varias URLs con coma)</label>
+            <input type="text" id="txtTurnUrl" placeholder="Ej: turn:tu-servidor:3478, turn:tu-servidor:443?transport=tcp" />
+          </div>
+
+          <div class="pass-row" style="margin-top: 0;">
+            <input type="text" id="txtTurnUser" placeholder="Usuario TURN (opcional)" />
+            <input type="password" id="txtTurnPass" placeholder="Contraseña TURN (opcional)" />
+          </div>
+
+          <div class="row-between" style="margin-top: 8px; gap: 10px;">
+            <button type="button" id="btnTestTurn" class="btn btn-secondary btn-sm">🔍 Probar TURN</button>
+            <span id="turnTestResult" class="muted small" style="flex: 1;"></span>
+          </div>
+        </div>
+      </details>
 
       <div class="modal-actions">
         <button id="btnCloseSettings" class="btn btn-ghost">Cancelar</button>
@@ -291,6 +378,7 @@
   <!-- Contenedor de notificaciones Toast -->
   <div id="toastContainer" class="toast-container"></div>
 
+  <script src="mqttSignaling.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

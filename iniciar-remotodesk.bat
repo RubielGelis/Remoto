@@ -15,18 +15,8 @@ if errorlevel 1 (
 )
 
 :: Instalar dependencias si faltan
-if not exist "server\node_modules" (
-    echo [1/2] Instalando dependencias del servidor...
-    call npm --prefix server install
-    if errorlevel 1 (
-        echo [ERROR] Fallo la instalacion del servidor.
-        pause
-        exit /b 1
-    )
-)
-
 if not exist "desktop\node_modules" (
-    echo [2/2] Instalando dependencias de la app de escritorio...
+    echo Instalando dependencias de la app de escritorio...
     call npm --prefix desktop install
     if errorlevel 1 (
         echo [ERROR] Fallo la instalacion de la app de escritorio.
@@ -38,34 +28,29 @@ if not exist "desktop\node_modules" (
 :MENU
 cls
 echo ========================================================
-echo                   REMOTODESK - WINDOWS
+echo            REMOTODESK - WINDOWS (SIN SERVIDOR)
 echo ========================================================
 echo.
-echo   1. Ejecutar Servidor + App de Escritorio
-echo   2. Modo Prueba Local (Servidor + 2 Instancias de App)
+echo   1. Ejecutar App de Escritorio (Modo Sin Servidor P2P)
+echo   2. Modo Prueba Local (2 Instancias P2P sin servidor)
 echo   3. Compilar ejecutable .EXE (Instalador y Portable)
-echo   4. Solo iniciar Servidor de Senalizacion
-echo   5. Solo abrir App de Escritorio
-echo   6. Reinstalar dependencias (npm install)
+echo   4. Iniciar Servidor WebSocket propio (opcional/avanzado)
+echo   5. Reinstalar dependencias (npm install)
 echo   0. Salir
 echo.
-set /p "OPT=Selecciona una opcion [1-6, 0 para salir]: "
+set /p "OPT=Selecciona una opcion [1-5, 0 para salir]: "
 
 if "%OPT%"=="1" goto RUN_NORMAL
 if "%OPT%"=="2" goto RUN_TEST
 if "%OPT%"=="3" goto BUILD_EXE
 if "%OPT%"=="4" goto RUN_SERVER_ONLY
-if "%OPT%"=="5" goto RUN_DESKTOP_ONLY
-if "%OPT%"=="6" goto REINSTALL
+if "%OPT%"=="5" goto REINSTALL
 if "%OPT%"=="0" exit /b 0
 goto MENU
 
 :RUN_NORMAL
 echo.
-echo Iniciando Servidor de Senalizacion...
-start "RemotoDesk - Servidor" cmd /k "cd /d "%~dp0server" && npm start"
-timeout /t 2 /nobreak >nul
-echo Iniciando RemotoDesk Desktop...
+echo Iniciando RemotoDesk Desktop (P2P sin servidor)...
 start "RemotoDesk - App" cmd /c "cd /d "%~dp0desktop" && npm start"
 echo.
 echo Listo. Puedes cerrar esta ventana o volver al menu.
@@ -74,16 +59,13 @@ goto MENU
 
 :RUN_TEST
 echo.
-echo Iniciando Servidor de Senalizacion...
-start "RemotoDesk - Servidor" cmd /k "cd /d "%~dp0server" && npm start"
-timeout /t 2 /nobreak >nul
-echo Iniciando Instancia 1...
+echo Iniciando Instancia 1 (sin servidor)...
 start "RemotoDesk - Instancia 1" cmd /c "cd /d "%~dp0desktop" && npm start"
 timeout /t 2 /nobreak >nul
-echo Iniciando Instancia 2...
+echo Iniciando Instancia 2 (sin servidor)...
 start "RemotoDesk - Instancia 2" cmd /c "cd /d "%~dp0desktop" && npm run start:second"
 echo.
-echo Listo. Ambas instancias abiertas para pruebas locales.
+echo Listo. Ambas instancias abiertas y se detectaran automaticamente en LAN.
 pause
 goto MENU
 

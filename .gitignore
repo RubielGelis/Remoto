@@ -3,6 +3,8 @@ server/node_modules/
 desktop/node_modules/
 desktop/dist/
 dist-installer/
+installer/tailscale.env
+installer/deps/
 *.log
 .DS_Store
 Thumbs.db

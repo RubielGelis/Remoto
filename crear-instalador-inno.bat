@@ -6,7 +6,8 @@ cd /d "%~dp0"
 title RemotoDesk - Crear InstaladorRemoto.exe (Inno Setup 6)
 
 echo ========================================================
-echo   GENERADOR DE INSTALADOR - REMOTODESK (INNO SETUP 6)
+echo   GENERADOR DE INSTALADOR - REMOTODESK P2P (INNO SETUP 6)
+echo   (Sin servidor requerido - LAN directo + Internet P2P)
 echo ========================================================
 echo.
 
@@ -40,17 +41,38 @@ goto PACK_APP
 :PACK_APP
 echo [1/3] Dependencias de desktop listas.
 echo.
+:: Cerrar instancias abiertas de RemotoDesk.exe para evitar bloqueo de archivos
+taskkill /F /IM RemotoDesk.exe >nul 2>nul
+if not errorlevel 1 (
+    echo [INFO] Se cerraron instancias abiertas de RemotoDesk.exe.
+    timeout /t 2 /nobreak >nul
+)
 echo [2/3] Empaquetando RemotoDesk (win-unpacked)...
 call npm --prefix desktop run pack:win
 if errorlevel 1 goto ERR_PACK
 
 if not exist "desktop\dist\win-unpacked\RemotoDesk.exe" goto NO_EXE
 
-:: 5. Compilar InstaladorRemoto.exe con Inno Setup 6
+:: 5. Leer Tailscale Auth Key opcional desde installer\tailscale.env
+set "TS_AUTH_KEY="
+if exist "installer\tailscale.env" (
+    for /f "usebackq tokens=1,* delims==" %%A in ("installer\tailscale.env") do (
+        if /i "%%A"=="TAILSCALE_AUTH_KEY" set "TS_AUTH_KEY=%%B"
+    )
+)
+if defined TS_AUTH_KEY (
+    echo [OK] Tailscale Auth Key detectada en installer\tailscale.env ^(auto-conexion activada^).
+) else (
+    echo [AVISO] No se encontro installer\tailscale.env con TAILSCALE_AUTH_KEY.
+    echo         Tailscale se instalara automaticamente, pero pedira iniciar sesion una vez.
+    echo         Copia installer\tailscale.env.example a installer\tailscale.env para auto-conexion 100%% desatendida.
+)
+
+:: 6. Compilar InstaladorRemoto.exe con Inno Setup 6
 echo.
 echo [3/3] Compilando InstaladorRemoto.exe con Inno Setup 6...
 if not exist "dist-installer" mkdir "dist-installer"
-"!ISCC!" "installer\RemotoDesk.iss"
+"!ISCC!" "/DTailscaleAuthKey=!TS_AUTH_KEY!" "installer\RemotoDesk.iss"
 if errorlevel 1 goto ERR_INNO
 
 echo.
